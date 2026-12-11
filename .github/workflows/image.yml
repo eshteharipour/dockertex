@@ -1,0 +1,155 @@
+name: Docker image
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-image-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: amd64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Build image
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          image="ghcr.io/${GITHUB_REPOSITORY,,}:$GITHUB_SHA-$ARCH"
+          printf 'DOCKERTEX_IMAGE=%s\n' "$image" >> "$GITHUB_ENV"
+          docker build --pull --platform "linux/$ARCH" \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --tag "$image" .
+
+      - name: Check packages and compile with all three engines
+        run: |
+          docker run --rm "$DOCKERTEX_IMAGE" bash -euo pipefail -c '
+            for package in latex-bin psnfss tools zref catchfile courier times helvetic logreq collection-bibtexextra; do
+              tlmgr info --only-installed "$package" | grep -E "^installed: +Yes$"
+            done
+            for package in acmart.cls IEEEtran.cls llncs.cls elsarticle.cls moderncv.cls exam.cls \
+                           minted.sty pgfplots.sty siunitx.sty xepersian.sty fontawesome6.sty \
+                           zref.sty catchfile.sty logreq.sty; do
+              kpsewhich "$package"
+            done
+            for tool in texliveonfly texlua latexindent latexminted pygmentize inkscape gs pdffonts; do
+              command -v "$tool"
+            done
+            texliveonfly --help >/dev/null
+            texlua "$(kpsewhich texlive-pkgassist.lua)" --help >/dev/null
+            fc-match -f "%{family}\n" Vazirmatn | grep -Fx Vazirmatn
+          '
+          cd "$(mktemp -d)"
+          cat > paper.tex <<'TEX'
+          \documentclass[conference]{IEEEtran}
+          \usepackage{booktabs,siunitx}
+          \begin{document}
+          \section{Results}
+          The measured distance was \qty{2}{\metre}.
+          \end{document}
+          TEX
+          cat > acm.tex <<'TEX'
+          \documentclass[sigconf,nonacm]{acmart}
+          \begin{document}
+          \title{A Test Paper}
+          \author{A. Writer}
+          \affiliation{\institution{Example University}\city{Example City}\country{US}}
+          \maketitle
+          A test of the ACM class.
+          \end{document}
+          TEX
+          cat > 'font sample.tex' <<'TEX'
+          \documentclass{moderncv}
+          \moderncvstyle{classic}
+          \name{A.}{Writer}
+          \usepackage{fontspec}
+          \setmainfont{Vazirmatn}
+          \begin{document}
+          \makecvtitle
+          \section{Experience}
+          \cvitem{2026}{A test of the ModernCV class.}
+          \end{document}
+          TEX
+          cat > refs.bib <<'BIB'
+          @book{knuth, author={Donald Knuth}, title={The TeXbook}, year={1984}}
+          BIB
+          cat > homework.tex <<'TEX'
+          \documentclass{exam}
+          \usepackage{fontspec}
+          \setmainfont{Libertinus Serif}
+          \usepackage[backend=biber]{biblatex}
+          \usepackage{minted}
+          \addbibresource{refs.bib}
+          \begin{document}
+          \begin{questions}
+          \question Run \mintinline{python}|print(2)| and cite the TeXbook \autocite{knuth}.
+          \end{questions}
+          \printbibliography
+          \end{document}
+          TEX
+          bash "$GITHUB_WORKSPACE/dockertex.sh" pdflatex_auto paper.tex acm.tex
+          bash "$GITHUB_WORKSPACE/dockertex.sh" xelatex_auto 'font sample.tex'
+          bash "$GITHUB_WORKSPACE/dockertex.sh" lualatex_auto homework
+          test -s paper.pdf
+          test -s acm.pdf
+          test -s 'font sample.pdf'
+          test -s homework.pdf
+          test -s homework.bbl
+
+      - name: Recover a damaged package cache
+        run: |
+          cache=dockertex-cache-check:/var/cache/dockertex
+          docker run --rm -v "$cache" "$DOCKERTEX_IMAGE" bash -ec '
+            touch "${TEXMFHOME:?}/unexpected.sty"
+          '
+          docker run --rm -v "$cache" "$DOCKERTEX_IMAGE" bash -ec '
+            test ! -e "${TEXMFHOME:?}/unexpected.sty"
+          '
+
+      - name: Push architecture image
+        if: github.ref == 'refs/heads/main'
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$DOCKERTEX_IMAGE"
+
+  publish:
+    needs: build
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    permissions:
+      packages: write
+    steps:
+      - name: Publish multi-platform tags
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          docker buildx imagetools create \
+            --tag "$image:$GITHUB_SHA" --tag "$image:latest" \
+            "$image:$GITHUB_SHA-amd64" "$image:$GITHUB_SHA-arm64"
+          docker buildx imagetools inspect "$image:latest"
